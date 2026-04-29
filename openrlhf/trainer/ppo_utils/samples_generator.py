@@ -20,20 +20,21 @@ def _collect_prompt_batch(dataloader_iter, num_prompts: int):
     collecting the returned prompts. Callers should still process any partial
     batch that was collected before exhaustion.
     """
-    prompts, labels = [], []
+    prompts, raw_messages, labels = [], [], []
     exhausted = False
 
     while len(prompts) < num_prompts:
         try:
-            _, batch_prompts, batch_labels = next(dataloader_iter)
+            _, batch_prompts, batch_raw_messages, batch_labels = next(dataloader_iter)
             remaining = num_prompts - len(prompts)
             prompts.extend(batch_prompts[:remaining])
+            raw_messages.extend(batch_raw_messages[:remaining])
             labels.extend(batch_labels[:remaining])
         except StopIteration:
             exhausted = True
             break
 
-    return prompts, labels, exhausted
+    return prompts, raw_messages, labels, exhausted
 
 
 class SamplesGenerator:
@@ -145,12 +146,17 @@ class SamplesGenerator:
         prompts_consumed = 0
         accepted_experiences: List[Experience] = []
 
-        prompts, labels, exhausted = _collect_prompt_batch(dataloader_iter, num_prompts)
+        prompts, raw_messages, labels, exhausted = _collect_prompt_batch(dataloader_iter, num_prompts)
         if not prompts:
             return [], prompts_consumed, True
 
         target_num_prompts = len(prompts)
-        pending_refs = self._dispatch_prompts_to_vllm(prompts, labels, **generate_kwargs)
+        pending_refs, ref_raw_messages = self._dispatch_prompts_to_vllm(
+            prompts, raw_messages, labels, **generate_kwargs
+        )
+        # Map ObjectRef -> raw conversational messages so the RM input builder
+        # can re-render via the RM tokenizer's chat template later.
+        ref_to_raw = {ref: msgs for ref, msgs in zip(pending_refs, ref_raw_messages)}
         prompts_consumed += target_num_prompts
 
         pbar = tqdm(range(target_num_prompts), desc="Generate samples")
@@ -158,8 +164,12 @@ class SamplesGenerator:
         while pending_refs:
             ready_refs, pending_refs = ray.wait(pending_refs, num_returns=1, timeout=10.0)
             for ref in ready_refs:
+                raw_msgs_for_ref = ref_to_raw.pop(ref, None)
                 experiences = [
-                    self._process_response_into_experience(response, **generate_kwargs) for response in ray.get(ref)
+                    self._process_response_into_experience(
+                        response, raw_messages=raw_msgs_for_ref, **generate_kwargs
+                    )
+                    for response in ray.get(ref)
                 ]
 
                 # Drop experiences if the average score falls outside the allowed range.
@@ -179,19 +189,25 @@ class SamplesGenerator:
                     pbar.update()
                 elif dynamic_filtering:
                     # Dispatch replacement for filtered prompt.
-                    new_prompts, new_labels, exhausted = _collect_prompt_batch(dataloader_iter, 1)
+                    new_prompts, new_raw_messages, new_labels, exhausted = _collect_prompt_batch(dataloader_iter, 1)
                     prompts_consumed += len(new_prompts)
                     if exhausted and not new_prompts:
                         for remaining_ref in pending_refs:
                             ray.cancel(remaining_ref)
                         return [], prompts_consumed, True
                     if new_prompts:
-                        new_refs = self._dispatch_prompts_to_vllm(new_prompts, new_labels, **generate_kwargs)
+                        new_refs, new_ref_raw = self._dispatch_prompts_to_vllm(
+                            new_prompts, new_raw_messages, new_labels, **generate_kwargs
+                        )
                         pending_refs.extend(new_refs)
+                        for r, m in zip(new_refs, new_ref_raw):
+                            ref_to_raw[r] = m
 
         return accepted_experiences, prompts_consumed, exhausted
 
-    def _dispatch_prompts_to_vllm(self, prompts: List[str], labels: List[str], **generate_kwargs) -> List:
+    def _dispatch_prompts_to_vllm(
+        self, prompts: List[str], raw_messages: List, labels: List[str], **generate_kwargs
+    ) -> List:
         """Send prompts to rollout executors and return Ray object refs."""
         sampling_params = SamplingParams(
             temperature=generate_kwargs.get("temperature", 1.0),
@@ -218,7 +234,8 @@ class SamplesGenerator:
             heapq.heappush(engine_heap, (current_load + n_samples, engine_idx))
 
         refs = []
-        for idx, (prompt, label) in enumerate(zip(prompts, labels)):
+        ref_raw_messages = []
+        for idx, (prompt, raw_msgs, label) in enumerate(zip(prompts, raw_messages, labels)):
             # Spread work across engines/workers in load-aware order.
             llm_engine = self.vllm_engines[engine_indices[idx]]
             ref = llm_engine.generate_responses.remote(
@@ -230,11 +247,22 @@ class SamplesGenerator:
                 num_samples=n_samples,
             )
             refs.append(ref)
+            # Track raw conversational messages per-ref so the experience maker can
+            # re-render them through the RM tokenizer's chat template (gopo-style).
+            ref_raw_messages.append(raw_msgs)
 
-        return refs
+        return refs, ref_raw_messages
 
-    def _process_response_into_experience(self, response, **generate_kwargs) -> Experience:
-        """Turn a single vLLM response into an Experience."""
+    def _process_response_into_experience(self, response, raw_messages=None, **generate_kwargs) -> Experience:
+        """Turn a single vLLM response into an Experience.
+
+        Args:
+            response: dict from the vLLM agent executor.
+            raw_messages: original conversational prompt (list of {"role","content"} dicts)
+                or None for non-conversational input. Stashed on the Experience as
+                ``raw_prompts`` so the gopo-style RM input builder can re-render via
+                the RM tokenizer's chat template.
+        """
         truncate_length = generate_kwargs.get("max_len", 2048)
 
         # Base rollout fields from the output.
@@ -291,6 +319,7 @@ class SamplesGenerator:
             action_mask=action_mask.unsqueeze(0),
             rollout_log_probs=rollout_log_probs.unsqueeze(0) if rollout_log_probs is not None else None,
             prompts=[response["prompt"]],
+            raw_prompts=[raw_messages],
             labels=[response["label"]],
             rewards=torch.tensor([reward_val]) if reward_val is not None else None,
             scores=torch.tensor([score_val]) if score_val is not None else None,

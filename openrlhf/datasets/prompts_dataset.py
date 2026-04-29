@@ -2,11 +2,13 @@ from torch.utils.data import Dataset
 from tqdm import tqdm
 
 
-def preprocess_data(data, input_template=None, input_key="input", label_key=None, apply_chat_template=None) -> str:
+def preprocess_data(data, input_template=None, input_key="input", label_key=None, apply_chat_template=None):
+    raw_messages = None
     if apply_chat_template:
         chat = data[input_key]
         if isinstance(chat, str):
             chat = [{"role": "user", "content": chat}]
+        raw_messages = list(chat)
         prompt = apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
     else:
         prompt = data[input_key]
@@ -15,7 +17,7 @@ def preprocess_data(data, input_template=None, input_key="input", label_key=None
 
     # for Reinforced Fine-tuning
     label = "" if label_key is None else data[label_key]
-    return prompt, label
+    return prompt, raw_messages, label
 
 
 class PromptDataset(Dataset):
@@ -49,11 +51,13 @@ class PromptDataset(Dataset):
             apply_chat_template = self.tokenizer.apply_chat_template
 
         self.prompts = []
+        self.raw_messages = []
         self.labels = []
         self.datasources = []
         for data in tqdm(dataset, desc="Preprocessing data", disable=not self.strategy.is_rank_0()):
-            prompt, label = preprocess_data(data, input_template, input_key, label_key, apply_chat_template)
+            prompt, raw_messages, label = preprocess_data(data, input_template, input_key, label_key, apply_chat_template)
             self.prompts.append(prompt)
+            self.raw_messages.append(raw_messages)
             self.labels.append(label)
             self.datasources.append(data.get("datasource", "default"))
 
@@ -62,15 +66,17 @@ class PromptDataset(Dataset):
         return length
 
     def __getitem__(self, idx):
-        return self.datasources[idx], self.prompts[idx], self.labels[idx]
+        return self.datasources[idx], self.prompts[idx], self.raw_messages[idx], self.labels[idx]
 
     def collate_fn(self, item_list):
         datasources = []
         prompts = []
+        raw_messages = []
         labels = []
-        for datasource, prompt, label in item_list:
+        for datasource, prompt, raw_msgs, label in item_list:
             datasources.append(datasource)
             prompts.append(prompt)
+            raw_messages.append(raw_msgs)
             labels.append(label)
 
-        return datasources, prompts, labels
+        return datasources, prompts, raw_messages, labels

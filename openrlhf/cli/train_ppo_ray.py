@@ -283,6 +283,12 @@ if __name__ == "__main__":
     parser.add_argument("--eval_steps", type=int, default=-1)
     parser.add_argument("--save_steps", type=int, default=-1)
     parser.add_argument("--logging_steps", type=int, default=1)
+    parser.add_argument(
+        "--num_completions_to_log",
+        type=int,
+        default=16,
+        help="How many decoded rollout samples to push to the wandb generated_samples table per step.",
+    )
     parser.add_argument("--ckpt_path", type=str, default="./ckpt/checkpoints_ppo_ray")
     parser.add_argument("--save_hf_ckpt", action="store_true", default=False)
     parser.add_argument("--disable_ds_ckpt", action="store_true", default=False)
@@ -387,6 +393,41 @@ if __name__ == "__main__":
     parser.add_argument("--micro_train_batch_size", type=int, default=4, help="batch size per GPU")
     parser.add_argument("--train_batch_size", type=int, default=128, help="Global training batch size")
     parser.add_argument("--normalize_reward", action="store_true", default=False, help="Enable Reward Normalization")
+    parser.add_argument(
+        "--rm_input_style",
+        type=str,
+        default="openrlhf",
+        choices=["openrlhf", "gopo"],
+        help=(
+            "How RM inputs are constructed. 'openrlhf' (default) feeds the actor-tokenizer "
+            "rollout sequences directly to the RM. 'gopo' decodes the actor output, "
+            "re-renders (prompt, completion) via the RM tokenizer's chat template, and "
+            "re-tokenizes left-padded — byte-identical to gopo's score_rollouts."
+        ),
+    )
+    parser.add_argument(
+        "--rm_runtime_zscore",
+        action="store_true",
+        default=False,
+        help=(
+            "Z-score the per-rollout RM rewards using nan-safe mean/std. Pairs with "
+            "--rm_input_style gopo (which forces --normalize_reward off) so the RM "
+            "doesn't double-normalize."
+        ),
+    )
+    parser.add_argument(
+        "--rm_position_ids_mode",
+        type=str,
+        default="pad_aware",
+        choices=["pad_aware", "arange"],
+        help=(
+            "RoPE position_ids for the RM forward. 'pad_aware' (default) keeps "
+            "OpenRLHF's issue-#217 behavior: position_ids = cumsum(attention_mask)-1. "
+            "'arange' lets HF default to arange(T) — required for byte-equivalent "
+            "scoring against an HF-trained RM (the RM's training-time RoPE phasing). "
+            "Forced to 'arange' under --rm_input_style gopo."
+        ),
+    )
     parser.add_argument("--top_p", type=float, default=1.0)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=42)
@@ -547,6 +588,28 @@ if __name__ == "__main__":
     if args.remote_rm_url:
         args.remote_rm_url = args.remote_rm_url.split(",")
 
+    # gopo-style RM input invariants:
+    #   - model-side normalize_reward must be off (we either pass scores through
+    #     unchanged or apply runtime z-score; double-normalization would silently
+    #     rescale rewards),
+    #   - apply_chat_template must be on so PromptDataset retains the raw
+    #     conversational messages needed to re-render via the RM template.
+    if args.rm_input_style == "gopo":
+        if args.normalize_reward:
+            print("[Warning] --rm_input_style gopo forces --normalize_reward off")
+            args.normalize_reward = False
+        if not args.apply_chat_template:
+            raise ValueError(
+                "--rm_input_style gopo requires --apply_chat_template so raw conversational "
+                "prompts are retained for re-rendering via the RM tokenizer's chat template."
+            )
+        if args.rm_position_ids_mode != "arange":
+            print(
+                "[Warning] --rm_input_style gopo forces --rm_position_ids_mode arange "
+                "(HF-trained RMs expect arange(T) RoPE phasing at inference)"
+            )
+            args.rm_position_ids_mode = "arange"
+
     if args.input_template and "{}" not in args.input_template:
         print("[Warning] {} not in args.input_template, set to None")
         args.input_template = None
@@ -592,7 +655,10 @@ if __name__ == "__main__":
         assert args.async_train, "--partial_rollout requires --async_train."
 
     if args.eval_dataset:
-        assert args.remote_rm_url, "`--eval_dataset` is only supported with `--remote_rm_url`."
+        assert args.remote_rm_url or args.reward_pretrain, (
+            "`--eval_dataset` requires either `--remote_rm_url` (agent-scored) "
+            "or `--reward_pretrain` (local RM-scored via the same RewardModelActor as training)."
+        )
 
     if args.use_kl_loss:
         if args.kl_estimator not in ["k2", "k3"]:

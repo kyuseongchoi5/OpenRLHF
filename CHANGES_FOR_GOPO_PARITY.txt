@@ -1,0 +1,156 @@
+OpenRLHF modifications for the PPO-vs-GRPO comparison against gopo
+==================================================================
+
+Goal: run vanilla PPO and vanilla GRPO inside OpenRLHF with task and
+optimization configs aligned to gopo recipes/Qwen3-1.7B/{ppo,grpo}/
+config_chat_*_seed42.yaml, while keeping the reward-model input and the
+wandb logging surface comparable to gopo.
+
+
+1. Reward-model input parity (already in tree before this work)
+---------------------------------------------------------------
+File:  openrlhf/trainer/ppo_utils/experience_maker.py  (_build_rm_inputs)
+       Re-renders actor completions through the RM tokenizer's chat
+       template + tokenises left-padded with add_special_tokens=False,
+       producing byte-identical RM inputs to gopo's score_rollouts.
+       Activated by --rm_input_style gopo (also forces
+       --rm_position_ids_mode arange and disables --normalize_reward).
+
+Test:  tests/test_rm_input_parity.py — 6 tests, all green under rl-ppo
+       env. Includes a verbatim inline of gopo's score_rollouts logic
+       so any drift from /root/gopo/src/open_r1/utils/rm_input.py:88-150
+       fails the test.
+
+
+2. Eval-with-local-RM patch (new)
+---------------------------------
+Problem: --eval_dataset was hard-gated on --remote_rm_url, so eval was
+         unreachable when scoring with a local RewardModelActor (our
+         setup with QRM-Llama3.1-8B-v2).
+
+Changes:
+  openrlhf/cli/train_ppo_ray.py:651
+      Relaxed the assert: eval_dataset now accepts --remote_rm_url OR
+      --reward_pretrain.
+
+  openrlhf/trainer/ppo_utils/experience_maker.py
+      New method RemoteExperienceMaker.score_samples(samples_list).
+      Builds gopo-style RM inputs over the eval rollout, dispatches
+      them through reward_model_group.forward, and writes
+      samples.rewards in-place. Reuses _build_rm_inputs so eval-time
+      RM inputs are byte-identical to training-time RM inputs.
+
+  openrlhf/trainer/ppo_trainer.py:evaluate
+      After samples_generator.generate_eval_samples(...), if rewards
+      are still None (local-RM case), calls score_samples() before
+      compute_eval_metrics.
+
+Effect: every --eval_steps, eval logs to wandb under eval/:
+  eval_default_pass1            (= mean reward over eval set)
+  eval_default_pass{N}          (= mean of per-prompt max over N)
+  eval_response_length_mean
+  eval_truncated_rate
+  eval_num_samples
+
+
+3. Bulk text-completion logging patch (new)
+-------------------------------------------
+Problem: only sample0 of each rollout was pushed to wandb's
+         train/generated_samples Table — one row per step, vs gopo's
+         full per-step Table (prompt/completion/rewards/advantages).
+
+Changes:
+  openrlhf/trainer/ppo_trainer.py:make_experience_batch
+      Replaces single sample0 with up to --num_completions_to_log
+      decoded sequences + their per-sample rewards.
+
+  openrlhf/utils/logging_utils.py:WandbLogger.log_train
+      Accepts list-of-rows; appends each row to the table per step
+      (with backward-compat for the old flat shape).
+
+  openrlhf/utils/logging_utils.py:TensorboardLogger.log_train
+      Same list-of-rows handling; concatenates rows as text.
+
+  openrlhf/cli/train_ppo_ray.py
+      New CLI flag: --num_completions_to_log (int, default 16).
+
+Effect: train/generated_samples is now a wandb Table with N rows per
+        step instead of 1. Columns unchanged: [global_step, text, reward].
+
+
+4. Production launch scripts (new)
+----------------------------------
+examples/scripts/train_grpo_ray_chat_seed42.sh
+    Vanilla-GRPO arm. --advantage_estimator group_norm, no critic.
+    n_samples_per_prompt=8, rollout_batch_size=128 (1024 generations/step),
+    train_batch_size=1024 (1 optimizer step/rollout, mirrors gopo's
+    GRPO recipe), --use_kl_loss --kl_estimator k3, --init_kl_coef 0.04.
+
+examples/scripts/train_ppo_ray_chat_seed42.sh
+    Canonical PPO arm. --advantage_estimator gae + --critic_pretrain
+    Qwen/Qwen3-1.7B. n_samples_per_prompt=1, rollout_batch_size=128,
+    train_batch_size=32 (4 minibatches/rollout, mirrors gopo's
+    num_mini_batches=4), --kl_estimator k1 (no --use_kl_loss; KL as
+    reward shaping), --eps_clip 0.2 --value_clip 0.2, --gamma 1.0
+    --lambd 0.95.
+
+Both scripts share:
+    --pretrain Qwen/Qwen3-1.7B
+    --reward_pretrain friendshipkim/QRM-Llama3.1-8B-v2
+    --prompt_data friendshipkim/UltraChat-200k --input_key prompt
+        --apply_chat_template
+    --eval_dataset friendshipkim/UltraChat-200k --eval_split val
+        --eval_n_samples_per_prompt 8 --eval_temperature 0.6
+    --max_len 3072 --max_new_tokens 2048
+    --actor_learning_rate 1e-6 --lr_warmup_ratio 0.02
+    --max_samples 64000 --num_episodes 1   (= 500 rollouts/global steps)
+    --save_steps 25 --save_hf_ckpt --max_ckpt_num 100
+    --eval_steps 25
+    --num_completions_to_log 16
+    --rm_input_style gopo
+    --colocate_all_models --vllm_enable_sleep --deepspeed_enable_sleep
+    --use_wandb True --wandb_project openrlhf-ppo-vs-grpo
+    --seed 42
+
+Both run on a single GPU with all five Ray actors (actor, [critic],
+reference, reward, vllm engine) colocated on CUDA:0 via sleep/wake
+offloading. Verified with H200 (143 GB).
+
+
+5. Verification
+---------------
+GRPO smoke (/tmp/grpo_logging_smoke.sh, run 2026-04-29):
+    train/generated_samples table: 32 rows = 16 × 2 steps         ✅
+    eval/eval_default_pass1 logged at step 2 (= 2.595)           ✅
+    no tracebacks                                                 ✅
+    wandb run: openrlhf-smoke-verification/runs/a23vgw9z
+
+PPO smoke (/tmp/ppo_logging_smoke.sh, run 2026-04-29):
+    train/generated_samples table: 32 rows                        ✅
+    eval/eval_default_pass1 logged at step 2 (= 2.536)           ✅
+    no tracebacks                                                 ✅
+
+
+6. Known caveats
+----------------
+- ppo_trainer.py:62 caps eval_data via --max_samples (existing
+  OpenRLHF behaviour, not introduced here). For our production runs
+  --max_samples=64000 ≫ val=500, so all 500 eval prompts are used.
+  Be aware if you ever shrink --max_samples below the eval set size.
+
+- Eval cost at production sizes: 500 prompts × eval_n_samples=8 ×
+  max_new_tokens=2048 ≈ 8-10 min per eval. With eval_steps=25 over
+  500 training steps that's ~3 hr of eval overhead on a ~25-30 hr
+  training run. Tune eval_n_samples_per_prompt or eval_steps if too
+  expensive.
+
+- vf_coef gap: gopo PPO scales critic loss by vf_coef=0.5 inside a
+  combined actor+critic loss. OpenRLHF uses separate optimizers and
+  no vf_coef knob. Not compensated in the launch script (using
+  critic_lr=9e-6 from the recipe verbatim, OpenRLHF-canonical PPO).
+
+- Whitening: gopo recipe uses whiten_advantages=false (deliberate
+  diagnostic choice). The OpenRLHF PPO script keeps OpenRLHF's
+  default advantage whitening on (canonical PPO). This is the user's
+  prioritised choice ("don't match gopo on this; prioritise OpenRLHF
+  setting").

@@ -26,6 +26,7 @@ class RemoteExperienceMaker:
         kl_controller,
         strategy,
         tokenizer,
+        rm_tokenizer=None,
         **kwargs,
     ):
         super().__init__()
@@ -39,6 +40,10 @@ class RemoteExperienceMaker:
         self.reward_model_group = reward_model_group
         self.initial_model_group = initial_model_group
         self.tokenizer = tokenizer
+        # Reward-model tokenizer used by the gopo-style RM input builder to
+        # re-render (prompt, completion) via the RM's chat template. None when
+        # rm_input_style != "gopo" or no reward model is configured.
+        self.rm_tokenizer = rm_tokenizer
         self.kl_ctl = kl_controller
 
     def split_rollout_samples(self, rollout_samples):
@@ -109,6 +114,96 @@ class RemoteExperienceMaker:
         """Gather ray refs and flatten results, deduplicating ring_attn/tp copies."""
         return list(itertools.chain.from_iterable(ray.get(refs)[::duplicate_factor]))
 
+    def _build_rm_inputs(self, samples_list: List[Experience]) -> List[dict]:
+        """Build gopo-style RM inputs per micro-batch.
+
+        For each batch:
+          1. Decode the action span via the actor tokenizer (skip_special_tokens=True
+             strips trailing pad/EOS).
+          2. Conversational path (raw_prompts available): if the last prompt
+             message is an assistant turn, pop it and prepend its content to the
+             completion (continue-final-message bootstrap). Build
+             ``messages = prompt + [{"role": "assistant", "content": bootstrap + completion}]``
+             and render via ``rm_tokenizer.apply_chat_template`` with
+             ``add_generation_prompt=False``.
+          3. Non-conversational fallback: ``texts = [p + c for p, c in zip(prompts, completions)]``.
+          4. Tokenize left-padded with ``add_special_tokens=False`` — the chat
+             template is responsible for any BOS/EOS. Left padding is required so
+             the RM's fliplr-argmax-EOS pooling matches HF's logits[:, 0]
+             semantics regardless of per-sequence length.
+        """
+        rm_inputs_per_micro = []
+        for samples in samples_list:
+            action_len = samples.action_mask.shape[1]
+            completion_ids = samples.sequences[:, -action_len:]
+            completions = self.tokenizer.batch_decode(completion_ids, skip_special_tokens=True)
+
+            raw = samples.raw_prompts or []
+            conversational = bool(raw) and any(msgs is not None for msgs in raw)
+
+            if conversational:
+                texts = []
+                for p_msgs, c_text in zip(raw, completions):
+                    if p_msgs is None:
+                        texts.append((samples.prompts[len(texts)] if samples.prompts else "") + c_text)
+                        continue
+                    p = list(p_msgs)
+                    bootstrap = ""
+                    if p and p[-1].get("role") == "assistant":
+                        bootstrap = p.pop()["content"]
+                    msgs = p + [{"role": "assistant", "content": bootstrap + c_text}]
+                    txt = self.rm_tokenizer.apply_chat_template(
+                        msgs, tokenize=False, add_generation_prompt=False
+                    )
+                    texts.append(txt)
+            else:
+                texts = [p + c for p, c in zip(samples.prompts, completions)]
+
+            rm_inputs = self.rm_tokenizer(
+                text=texts,
+                return_tensors="pt",
+                padding=True,
+                padding_side="left",
+                add_special_tokens=False,
+            )
+            rm_inputs_per_micro.append(rm_inputs)
+        return rm_inputs_per_micro
+
+    @torch.no_grad()
+    def score_samples(self, samples_list: List[Experience]) -> List[Experience]:
+        """Run the local RM over generated samples and populate ``rewards`` in-place.
+
+        Used by the eval flow when ``--reward_pretrain`` is set (no remote RM
+        URL). Reuses the gopo-style RM input path so eval-time RM inputs are
+        byte-identical to training-time RM inputs.
+        """
+        args = self.strategy.args
+        if self.reward_model_group is None:
+            raise ValueError("score_samples requires a local reward_model_group")
+
+        duplicate_factor = args.ring_attn_size * args.ds_tensor_parallel_size
+
+        if self.rm_tokenizer is not None:
+            rm_inputs = self._build_rm_inputs(samples_list)
+            rm_sequences_list = [x["input_ids"] for x in rm_inputs]
+            rm_attention_mask_list = [x["attention_mask"] for x in rm_inputs]
+        else:
+            rm_sequences_list = [s.sequences for s in samples_list]
+            rm_attention_mask_list = [s.attention_mask for s in samples_list]
+
+        r_refs = self._dispatch_forward(
+            self.reward_model_group,
+            args.colocate_all_models,
+            sequences=rm_sequences_list,
+            attention_mask=rm_attention_mask_list,
+            pad_sequence=[True] * len(samples_list),
+        )
+        rewards_list = self._flatten_results(r_refs, duplicate_factor)
+        for samples, r in zip(samples_list, rewards_list):
+            samples.rewards = r
+            samples.info["reward"] = r
+        return samples_list
+
     @torch.no_grad()
     def make_experience(self, samples_list: List[Experience]) -> List[Experience]:
         """Turn samples into experience by calculating logprobs, values, rewards, and kl divergence."""
@@ -135,11 +230,22 @@ class RemoteExperienceMaker:
         if use_reward_model:
             if self.reward_model_group is None:
                 raise ValueError("reward_model_group is required when rewards are not precomputed")
+            if self.rm_tokenizer is not None:
+                # gopo-style: decode actor outputs and re-render via the RM's
+                # chat template, then re-tokenize left-padded. This makes the
+                # RM input byte-identical regardless of whether the actor and
+                # RM share a tokenizer.
+                rm_inputs = self._build_rm_inputs(samples_list)
+                rm_sequences_list = [x["input_ids"] for x in rm_inputs]
+                rm_attention_mask_list = [x["attention_mask"] for x in rm_inputs]
+            else:
+                rm_sequences_list = sequences_list
+                rm_attention_mask_list = attention_mask_list
             r_refs = self._dispatch_forward(
                 self.reward_model_group,
                 args.colocate_all_models,
-                sequences=sequences_list,
-                attention_mask=attention_mask_list,
+                sequences=rm_sequences_list,
+                attention_mask=rm_attention_mask_list,
                 pad_sequence=[True] * len(samples_list),
             )
         else:
@@ -184,6 +290,22 @@ class RemoteExperienceMaker:
 
         if use_reward_model:
             rewards_list = self._flatten_results(r_refs, duplicate_factor)
+            # Optional gopo-style runtime z-score: normalize across the full
+            # rollout (concatenated across all micro-batches) using nan-safe
+            # mean/std, then split back per-experience. Pairs with
+            # ``--normalize_reward false`` (model-side normalization off) so the
+            # RM doesn't double-normalize.
+            if getattr(args, "rm_runtime_zscore", False):
+                all_r = torch.cat([r.reshape(-1) for r in rewards_list], dim=0).float()
+                mask = ~torch.isnan(all_r)
+                if mask.any():
+                    centered = torch.where(mask, all_r - torch.nanmean(all_r), torch.zeros_like(all_r))
+                    mean = torch.nanmean(all_r)
+                    std = ((centered.pow(2) * mask).sum() / mask.sum().clamp(min=1)).sqrt().clamp(min=1e-8)
+                    normalized = (all_r - mean) / std
+                    splits = [r.numel() for r in rewards_list]
+                    flat = list(torch.split(normalized, splits))
+                    rewards_list = [n.view_as(r) for n, r in zip(flat, rewards_list)]
             for i, samples in enumerate(samples_list):
                 samples.rewards = rewards_list[i]
                 samples.info["reward"] = rewards_list[i]

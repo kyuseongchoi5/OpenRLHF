@@ -157,6 +157,7 @@ class RewardModelActor(BaseModelActor):
             ds_config=strategy.get_ds_eval_config(offload=strategy.args.ref_reward_offload),
             value_head_prefix=strategy.args.value_head_prefix,
             packing_samples=strategy.args.packing_samples,
+            position_ids_mode=getattr(strategy.args, "rm_position_ids_mode", "pad_aware"),
         )
         strategy.print(model)
         strategy.print("reward normalization status: {}".format(strategy.args.normalize_reward))

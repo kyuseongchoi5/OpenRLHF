@@ -63,6 +63,10 @@ class Experience:
     # ── Metadata (not part of RL computation) ──
     index: list[int] = None
     prompts: list[str] = field(default_factory=list)
+    # Raw conversational messages [{"role": ..., "content": ...}, ...] per sample;
+    # None entries when input was a plain (non-conversational) string. Used by the
+    # gopo-style RM input builder to re-render via the RM tokenizer's chat template.
+    raw_prompts: list = field(default_factory=list)
     labels: list[str] = field(default_factory=list)
     info: dict = field(default_factory=dict)  # per-sample metrics for logging
 

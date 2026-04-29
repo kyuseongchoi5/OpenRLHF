@@ -35,6 +35,7 @@ def get_llm_for_sequence_regression(
     value_head_prefix="score",
     device_map=None,
     packing_samples=False,
+    position_ids_mode="pad_aware",
     **kwargs,
 ) -> nn.Module:
     """Retrieve a transformer model with a sequence regression head on top.
@@ -76,7 +77,13 @@ def get_llm_for_sequence_regression(
     base_class = AutoModel._model_mapping[type(config)]
     base_pretrained_class = base_class.__base__
     if model_type == "reward":
-        cls_class = _get_reward_model(base_pretrained_class, base_class, value_head_prefix, packing_samples)
+        cls_class = _get_reward_model(
+            base_pretrained_class,
+            base_class,
+            value_head_prefix,
+            packing_samples,
+            position_ids_mode=position_ids_mode,
+        )
     else:
         cls_class = _get_critic_model(base_pretrained_class, base_class, value_head_prefix, packing_samples)
 
@@ -162,9 +169,24 @@ def get_llm_for_sequence_regression(
     return model
 
 
-def _get_reward_model(base_pretrained_model, base_llm_model, value_head_prefix="score", packing_samples=False):
+def _get_reward_model(
+    base_pretrained_model,
+    base_llm_model,
+    value_head_prefix="score",
+    packing_samples=False,
+    position_ids_mode="pad_aware",
+):
+    _position_ids_mode = position_ids_mode  # bind for class-body scope below
+
     class RewardModel(base_pretrained_model):
         supports_gradient_checkpointing = True
+        # "pad_aware": position_ids = cumsum(attention_mask) - 1 (OpenRLHF default,
+        #   fix from issue #217). Real tokens see positions [0, n).
+        # "arange":    position_ids = None → HF defaults to arange(T). Real tokens
+        #   in left-padded rows see positions [k, T). Required for byte-equivalent
+        #   scoring against an RM trained through HF (e.g. gopo's RM pipeline) —
+        #   those checkpoints expect HF's default RoPE phasing.
+        position_ids_mode = _position_ids_mode
 
         def __init__(self, config: AutoConfig):
             super().__init__(config)
@@ -206,6 +228,11 @@ def _get_reward_model(base_pretrained_model, base_llm_model, value_head_prefix="
                     input_ids, attention_mask, ring_attn_group
                 )
                 forward_attention_mask = None
+            elif self.position_ids_mode == "arange":
+                # Defer to HF's default (arange). Real tokens in left-padded
+                # rows then see RoPE phases [k, T) — matches the phasing
+                # used by HF-trained RMs at inference time.
+                position_ids = None
             else:
                 # https://github.com/OpenRLHF/OpenRLHF/issues/217
                 position_ids = attention_mask.long().cumsum(-1) - 1

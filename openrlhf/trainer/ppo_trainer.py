@@ -87,7 +87,7 @@ def compute_eval_metrics(eval_dataloader, samples_list, n_samples_per_prompt):
         return {}
 
     prompt_to_datasource = {}
-    for datasources, prompts, labels in eval_dataloader:
+    for datasources, prompts, _raw_messages, labels in eval_dataloader:
         for prompt, datasource in zip(prompts, datasources):
             prompt_to_datasource[prompt] = datasource
 
@@ -156,6 +156,7 @@ class BasePPOTrainer(ABC):
         reference_model_group: RayActorGroup,
         vllm_engines,
         tokenizer,
+        rm_tokenizer=None,
     ) -> None:
         self.strategy = strategy
         self.args = strategy.args
@@ -166,6 +167,7 @@ class BasePPOTrainer(ABC):
         self.reference_model_group = reference_model_group
         self.vllm_engines = vllm_engines
         self.tokenizer = tokenizer
+        self.rm_tokenizer = rm_tokenizer
 
         if self.args.kl_target:
             self.kl_ctl = AdaptiveKLController(self.args.init_kl_coef, self.args.kl_target, self.args.kl_horizon)
@@ -180,6 +182,7 @@ class BasePPOTrainer(ABC):
             self.kl_ctl,
             self.strategy,
             tokenizer,
+            rm_tokenizer=rm_tokenizer,
         )
 
         # Tracking backends
@@ -213,13 +216,25 @@ class BasePPOTrainer(ABC):
         experiences = self.experience_maker.make_experience_batch(rollout_samples)
         make_experience_time = time.time() - t0
 
-        # Peek at the first decoded sample for quick sanity check.
+        # Decode up to N samples for the wandb generated_samples table. N caps
+        # per-step volume so a 500-step × 1024-sample run doesn't blow up wandb;
+        # the gopo equivalent (log_completions=True) tables the full rollout, so
+        # bump --num_completions_to_log if you want full parity.
         _decode = self.tokenizer.decode if _TRANSFORMERS_V5 else self.tokenizer.batch_decode
-        sample0 = [
-            _decode(experiences[0].sequences[0].unsqueeze(0), skip_special_tokens=True)[0],
-            experiences[0].info["reward"][0].item(),
-        ]
-        logger.info(f"Sample: {sample0}")
+        max_to_log = int(getattr(self.args, "num_completions_to_log", 16))
+        sample_rows = []
+        for exp in experiences:
+            n_in_exp = exp.sequences.shape[0]
+            rewards_t = exp.info.get("reward")
+            for k in range(n_in_exp):
+                if len(sample_rows) >= max_to_log:
+                    break
+                text = _decode(exp.sequences[k].unsqueeze(0), skip_special_tokens=True)[0]
+                r = rewards_t[k].item() if rewards_t is not None else float("nan")
+                sample_rows.append([text, r])
+            if len(sample_rows) >= max_to_log:
+                break
+        logger.info(f"Sample[0]: {sample_rows[0] if sample_rows else None}")
 
         # Compute ground-truth rollout stats BEFORE dynamic batch splitting
         rollout_stats = self._compute_rollout_stats(experiences)
@@ -258,7 +273,7 @@ class BasePPOTrainer(ABC):
         # Merge rollout stats (ground-truth, pre-dynamic-batch)
         status.update(rollout_stats)
 
-        status["generated_samples"] = sample0
+        status["generated_samples"] = sample_rows
         return status, global_step + 1
 
     def ppo_train(self, global_steps: int) -> Dict:
@@ -469,6 +484,18 @@ class PPOTrainer(BasePPOTrainer):
         self.prompts_dataloader, self.eval_dataloader, self.max_steps = prepare_datasets(strategy, tokenizer)
         self.generate_kwargs = generate_kwargs
 
+        # Reward-model tokenizer for gopo-style RM input building. Loaded on the
+        # trainer process so the experience maker can decode actor outputs and
+        # re-render via the RM's chat template before dispatching tensors to the
+        # RM. Left-padding is required: it makes the RM's fliplr-argmax-EOS
+        # pooling agree with HF's logits[:, 0] semantics.
+        rm_tokenizer = None
+        if getattr(strategy.args, "rm_input_style", "openrlhf") == "gopo" and strategy.args.reward_pretrain:
+            rm_pretrain = strategy.args.reward_pretrain.split(",")[0]
+            rm_tokenizer = get_tokenizer(
+                rm_pretrain, None, "left", strategy, use_fast=not strategy.args.disable_fast_tokenizer
+            )
+
         # sample generation
         self.samples_generator = SamplesGenerator(
             strategy=strategy,
@@ -487,6 +514,7 @@ class PPOTrainer(BasePPOTrainer):
             reference_model_group,
             vllm_engines,
             tokenizer,
+            rm_tokenizer=rm_tokenizer,
         )
 
     def get_max_steps(self):
@@ -572,6 +600,10 @@ class PPOTrainer(BasePPOTrainer):
         logger.info(f"⏰ Evaluation start time: {time.strftime('%Y-%m-%d %H:%M:%S')}")
 
         samples_list = self.samples_generator.generate_eval_samples(**generate_kwargs)
+        # Local-RM path: completions come back without rewards (no agent
+        # executor). Score them with the same local RM used in training.
+        if samples_list and samples_list[0].rewards is None:
+            samples_list = self.experience_maker.score_samples(samples_list)
         logs = compute_eval_metrics(self.eval_dataloader, samples_list, generate_kwargs["n_samples_per_prompt"])
 
         if self.wandb_logger:

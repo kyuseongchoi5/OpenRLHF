@@ -88,9 +88,15 @@ class WandbLogger:
 
         generated_samples = logs_dict.pop("generated_samples", None)
         if generated_samples:
+            # generated_samples is now a list of [text, reward] rows (was a
+            # single flat [text, reward] before bulk logging was added).
+            # Backward-compatibility shim: wrap a flat row into a list of one.
+            if generated_samples and not isinstance(generated_samples[0], (list, tuple)):
+                generated_samples = [generated_samples]
             # https://github.com/wandb/wandb/issues/2981#issuecomment-1997445737
             new_table = self.handle.Table(columns=self.samples_table.columns, data=self.samples_table.data)
-            new_table.add_data(global_step, *generated_samples)
+            for row in generated_samples:
+                new_table.add_data(global_step, *row)
             self.samples_table = new_table
             self.handle.log({"train/generated_samples": new_table})
 
@@ -120,11 +126,11 @@ class TensorboardLogger:
         self.writer = SummaryWriter(log_dir=log_dir)
 
     def log_train(self, global_step: int, logs_dict: Dict[str, Any]) -> None:
-        generated_samples = logs_dict.get("generated_samples")
         for k, v in logs_dict.items():
             if k == "generated_samples" and v is not None:
-                text, reward = generated_samples
-                formatted_text = f"Sample:\\n{text}\\n\\nReward: {reward:.4f}"
+                rows = v if isinstance(v[0], (list, tuple)) else [v]
+                parts = [f"Sample {i}:\\n{text}\\n\\nReward: {reward:.4f}" for i, (text, reward) in enumerate(rows)]
+                formatted_text = "\\n\\n---\\n\\n".join(parts)
                 self.writer.add_text("train/generated_samples", formatted_text, global_step)
             elif v is not None:
                 self.writer.add_scalar(f"train/{k}", v, global_step)
